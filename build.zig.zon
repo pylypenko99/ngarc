@@ -1,0 +1,20 @@
+.{
+    .name = .ngarc,
+    .version = "1.0.0",
+    .fingerprint = 0xc6767b0ac79a9721,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .nextgen_codecs = .{
+            .url = "https://github.com/pylypenko99/nextgen-codecs/archive/refs/tags/v1.0.0.tar.gz",
+            .hash = "nextgen_codecs-1.0.0-XegpDDgUBQBRhSuSStngXsug26QKzM8z0_K5HNfeQPMq",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "docs",
+        "LICENSE",
+        "README.md",
+    },
+}
