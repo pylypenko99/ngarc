@@ -719,12 +719,12 @@ fn posixModeOf(e: *const archive.ManifestEntry) u32 {
 fn methodString(gpa: Allocator, r: *const archive.ArchiveReader) ![]u8 {
     var used: [3]bool = .{ false, false, false };
     for (r.blocks) |b| {
-        used[@intFromEnum(b.codec)] = true;
+        used[@backingInt(b.codec)] = true;
     }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     for ([_]codec.CodecId{ .fgp6, .mbw6, .store }) |c| {
-        if (!used[@intFromEnum(c)]) continue;
+        if (!used[@backingInt(c)]) continue;
         if (out.items.len > 0) try out.append(gpa, '+');
         for (c.name()) |ch| try out.append(gpa, std.ascii.toUpper(ch));
     }
