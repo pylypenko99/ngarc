@@ -408,19 +408,19 @@ pub const Handler = struct {
             } else if (nameIs(w, "solid")) {
                 o.solid = pv.asBool() orelse (boolFromBstr(pv.asBstr()) orelse return com.E_INVALIDARG);
             } else if (nameIs(w, "s")) {
-                // 7-Zip's standard solid switch: `-ms=off`, `-ms=on`, `-ms=16m`.
+                // 7-Zip's standard solid switch: `-ms=off` (=0), `-ms=on`, `-ms=16m`.
                 if (pv.asBstr()) |s| {
                     if (nameIs(s, "on")) {
                         o.solid = true;
                     } else if (nameIs(s, "off")) {
                         o.solid = false;
                     } else if (sizeFromBstr(s)) |bytes| {
-                        o.block_size = std.math.cast(usize, bytes) orelse return com.E_INVALIDARG;
+                        if (bytes == 0) o.solid = false else o.block_size = std.math.cast(usize, bytes) orelse return com.E_INVALIDARG;
                     } else return com.E_INVALIDARG;
                 } else if (pv.asBool()) |b| {
                     o.solid = b;
                 } else if (pv.asU64()) |bytes| {
-                    o.block_size = std.math.cast(usize, bytes) orelse return com.E_INVALIDARG;
+                    if (bytes == 0) o.solid = false else o.block_size = std.math.cast(usize, bytes) orelse return com.E_INVALIDARG;
                 } else return com.E_INVALIDARG;
             } else if (nameIs(w, "x") or nameIs(w, "level")) {
                 // Level 0 means "store"; any other level keeps the codec (policy) untouched.
@@ -498,6 +498,7 @@ fn sizeFromBstr(w: ?[]const u16) ?u64 {
         const c = std.ascii.toLower(@intCast(s[i]));
         i += 1;
         mult = switch (c) {
+            'b' => 1,
             'k' => 1024,
             'm' => 1024 * 1024,
             'g' => 1024 * 1024 * 1024,

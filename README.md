@@ -160,12 +160,26 @@ Creation requires a seekable output stream (the fixed header is patched at offse
 like 7-Zip's own `.7z` handler, so `7z a -so` reports "Not implemented".
 
 7-Zip's **GUI** builds the "Method", "Solid" and "Encryption" controls from a format-name table
-compiled into `CompressDialog.cpp` (7z, Zip, GZip, BZip2, xz, Tar, wim, Hash), so for `nga` those
-controls stay empty/disabled — a GUI limitation, not a plugin one. Use the command line above, or
-type the switches into the dialog's **Parameters** field, which is forwarded to the handler as
-`ISetProperties`: `m=mbw6`, `m=fgp6`, `m=store`, `m=best`, `s=off` (non-solid), `s=16m` (block size).
-Encrypted archives can be created from the command line (`-p…`); in the GUI only extraction prompts
-for a password.
+compiled into `CompressDialog.cpp` (7z, Zip, GZip, BZip2, xz, Tar, wim, Hash), so a stock build shows
+no method list for `nga` — a GUI limitation, not a plugin one. Without patching, use the command line
+above or type the switches into the dialog's **Parameters** field, which is forwarded to the handler
+as `ISetProperties`: `m=mbw6`, `m=fgp6`, `m=store`, `m=best`, `s=off` (non-solid), `s=16m` (block
+size). Encrypted archives can be created from the command line (`-p…`); in the GUI only extraction
+prompts for a password.
+
+To get a real dropdown, apply [`plugin/7zip/7z2600-gui-nga.patch`](plugin/7zip/7z2600-gui-nga.patch)
+to the 7-Zip 26.00 sources — it adds an `nga` row with Auto / MBW6 / FGP6 / Copy, the solid block
+size combo and the `XChaCha20-Poly1305` label:
+
+```bash
+git apply 7z2600-gui-nga.patch
+cd CPP/7zip/UI/GUI && nmake NEW_COMPILER=1     # or build GUI.dsp in Visual Studio
+# as administrator: replace only the GUI compressor
+copy 7zG.exe "C:\Program Files\7-Zip\7zG.exe"
+```
+
+Both the file manager's "Add" button and Explorer's "Add to archive…" open the dialog through
+`7zG.exe`, so replacing that single binary is enough (`7zFM.exe` needs no patch).
 
 ---
 

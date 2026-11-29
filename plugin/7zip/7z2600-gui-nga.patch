@@ -1,0 +1,69 @@
+diff --git a/CPP/7zip/UI/GUI/CompressDialog.cpp b/CPP/7zip/UI/GUI/CompressDialog.cpp
+index 53e56fe..dff37ba 100644
+--- a/CPP/7zip/UI/GUI/CompressDialog.cpp
++++ b/CPP/7zip/UI/GUI/CompressDialog.cpp
+@@ -137,7 +137,10 @@ enum EMethodID
+   kCrc32,
+   kCrc64,
+   kGnu,
+-  kPosix
++  kPosix,
++  kAuto,
++  kFgp6,
++  kMbw6
+ };
+ 
+ static LPCSTR const kMethodsNames[] =
+@@ -157,6 +160,9 @@ static LPCSTR const kMethodsNames[] =
+   , "CRC64"
+   , "GNU"
+   , "POSIX"
++  , "Auto"
++  , "FGP6"
++  , "MBW6"
+ };
+ 
+ static const EMethodID g_7zMethods[] =
+@@ -233,6 +239,14 @@ static const EMethodID g_HashMethods[] =
+   // , kCrc64
+ };
+ 
++static const EMethodID g_NgaMethods[] =
++{
++  kAuto,
++  kMbw6,
++  kFgp6,
++  kCopy
++};
++
+ static const UInt32 kFF_Filter      = 1 << 0;
+ static const UInt32 kFF_Solid       = 1 << 1;
+ static const UInt32 kFF_MultiThread = 1 << 2;
+@@ -352,6 +366,13 @@ static const CFormatInfo g_Formats[] =
+     (0 << 0),
+     METHODS_PAIR(g_HashMethods),
+     0
++  },
++  {
++    // ngarc format handler (Formats\nga.dll): FGP6/MBW6/store with optional encryption.
++    "nga",
++    (1 << 10) - 1,
++    METHODS_PAIR(g_NgaMethods),
++    kFF_Solid | kFF_Encrypt | kFF_MultiThread | kFF_MemUse
+   }
+ };
+ 
+@@ -1729,6 +1750,13 @@ void CCompressDialog::SetEncryptionMethod()
+     _encryptionMethod.SetCurSel(0);
+     _default_encryptionMethod_Index = 0;
+   }
++  else if (ai.Name.IsEqualTo_Ascii_NoCase("nga"))
++  {
++    // The .nga handler always uses XChaCha20-Poly1305 with an Argon2id-derived key.
++    ComboBox_AddStringAscii(_encryptionMethod, "XChaCha20-Poly1305");
++    _encryptionMethod.SetCurSel(0);
++    _default_encryptionMethod_Index = 0;
++  }
+   else if (ai.Is_Zip())
+   {
+     const int index = FindRegistryFormat(ai.Name);
