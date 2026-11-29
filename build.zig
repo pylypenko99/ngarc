@@ -65,6 +65,26 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
+    // 7-Zip format plugin (install the DLL as `<7-Zip>\Formats\nga.dll`): `zig build 7z`
+    const plugin_mod = b.createModule(.{
+        .root_source_file = b.path("plugin/7zip/src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ngarc", .module = lib_mod },
+        },
+    });
+    plugin_mod.linkSystemLibrary("oleaut32", .{});
+    const plugin = b.addLibrary(.{
+        .name = "nga",
+        .root_module = plugin_mod,
+        .linkage = .dynamic,
+    });
+    const install_plugin = b.addInstallArtifact(plugin, .{
+        .dest_dir = .{ .override = .{ .custom = "7zip" } },
+    });
+    b.step("7z", "Build the 7-Zip format plugin (nga.dll)").dependOn(&install_plugin.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();

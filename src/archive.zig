@@ -273,6 +273,160 @@ const Cursor = struct {
     }
 };
 
+// ---- Pluggable I/O: the engine works on caller-supplied byte streams ----
+
+/// Sequential output sink for archive bytes (filesystem, 7-Zip stream, memory, ...).
+pub const ArchiveSink = struct {
+    ctx: *anyopaque,
+    /// Append `bytes` at the current end of the archive.
+    write: *const fn (ctx: *anyopaque, bytes: []const u8) anyerror!void,
+    /// Deliver the final 32-byte `FixedHeader`; it must end up at archive offset 0
+    /// after every `write` has been performed.
+    writeFixedHeader: *const fn (ctx: *anyopaque, hdr: []const u8) anyerror!void,
+};
+
+/// `ArchiveSink` over an open archive file (positional writes; header patched at offset 0).
+pub const FileSink = struct {
+    file: Io.File,
+    io: Io,
+    offset: u64 = 0,
+
+    pub fn sink(self: *FileSink) ArchiveSink {
+        return .{ .ctx = self, .write = write, .writeFixedHeader = writeFixedHeader };
+    }
+
+    fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
+        const self: *FileSink = @ptrCast(@alignCast(ctx));
+        try self.file.writePositionalAll(self.io, bytes, self.offset);
+        self.offset += bytes.len;
+    }
+
+    fn writeFixedHeader(ctx: *anyopaque, hdr: []const u8) anyerror!void {
+        const self: *FileSink = @ptrCast(@alignCast(ctx));
+        try self.file.writePositionalAll(self.io, hdr[0..FIXED_HEADER_LEN], 0);
+    }
+};
+
+/// Random-access input for reading an archive.
+pub const ArchiveSource = union(enum) {
+    /// File handle owned by the reader: `ArchiveReader.deinit` closes it.
+    file: Io.File,
+    custom: Custom,
+
+    pub const Custom = struct {
+        ctx: *anyopaque,
+        len: u64,
+        /// Read up to `buf.len` bytes at absolute `offset`; returns bytes actually read.
+        readAt: *const fn (ctx: *anyopaque, offset: u64, buf: []u8) anyerror!usize,
+        /// Invoked exactly once by `ArchiveReader.deinit`.
+        close: ?*const fn (ctx: *anyopaque) void = null,
+    };
+
+    fn length(self: ArchiveSource, io: Io) !u64 {
+        return switch (self) {
+            .file => |f| try f.length(io),
+            .custom => |c| c.len,
+        };
+    }
+
+    fn readAt(self: ArchiveSource, io: Io, offset: u64, buf: []u8) anyerror!usize {
+        return switch (self) {
+            .file => |f| try f.readPositionalAll(io, buf, offset),
+            .custom => |c| try c.readAt(c.ctx, offset, buf),
+        };
+    }
+
+    fn deinit(self: ArchiveSource, io: Io) void {
+        switch (self) {
+            .file => |f| f.close(io),
+            .custom => |c| if (c.close) |close_fn| close_fn(c.ctx),
+        }
+    }
+};
+
+/// Sequential reader over one input file's content.
+pub const SourceReader = struct {
+    ctx: *anyopaque,
+    /// Read up to `buf.len` bytes; `0` means end of file.
+    /// Returning `error.SourceSkipped` on the first read omits the entry from the archive.
+    read: *const fn (ctx: *anyopaque, buf: []u8) anyerror!usize,
+    /// Invoked exactly once when the engine is done with this source (also on error).
+    close: ?*const fn (ctx: *anyopaque) void = null,
+};
+
+/// `SourceReader` for a regular file under `dir`, opened lazily on the first read.
+pub const FileSource = struct {
+    io: Io,
+    dir: Io.Dir,
+    path: []const u8,
+    file: ?Io.File = null,
+
+    pub fn reader(self: *FileSource) SourceReader {
+        return .{ .ctx = self, .read = read, .close = close };
+    }
+
+    fn read(ctx: *anyopaque, buf: []u8) anyerror!usize {
+        const self: *FileSource = @ptrCast(@alignCast(ctx));
+        if (self.file == null) self.file = try self.dir.openFile(self.io, self.path, .{});
+        while (true) {
+            const n = self.file.?.readStreaming(self.io, &.{buf}) catch |err| switch (err) {
+                error.EndOfStream => return 0,
+                else => return err,
+            };
+            if (n != 0) return n;
+        }
+    }
+
+    fn close(ctx: *anyopaque) void {
+        const self: *FileSource = @ptrCast(@alignCast(ctx));
+        if (self.file) |f| {
+            f.close(self.io);
+            self.file = null;
+        }
+    }
+};
+
+/// One entry handed to `packArchive()`.
+pub const PackInput = struct {
+    /// Normalized POSIX relative path stored in the manifest.
+    path: []const u8,
+    kind: meta.EntryKind,
+    mode: u32,
+    mtime_ns: i64,
+    link_target: []const u8 = &.{},
+    /// Hint that the content is already compressed (isolates it into `store` blocks in solid mode).
+    incompressible: bool = false,
+    /// Required for `.file` entries.
+    reader: ?SourceReader = null,
+};
+
+/// Progress notification for `packArchive()`.
+pub const PackProgress = struct {
+    ctx: *anyopaque,
+    /// Called after each fully packed input with the total raw bytes packed so far.
+    update: *const fn (ctx: *anyopaque, packed_bytes: u64) anyerror!void,
+};
+
+/// Push-style byte sink for entry content.
+pub const ByteSink = struct {
+    ctx: *anyopaque,
+    write: *const fn (ctx: *anyopaque, bytes: []const u8) anyerror!void,
+};
+
+const FileByteSink = struct {
+    file: Io.File,
+    io: Io,
+
+    fn sink(self: *FileByteSink) ByteSink {
+        return .{ .ctx = self, .write = write };
+    }
+
+    fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
+        const self: *FileByteSink = @ptrCast(@alignCast(ctx));
+        try self.file.writeStreamingAll(self.io, bytes);
+    }
+};
+
 /// Pack `inputs` (files/directories/symlinks relative to `base_dir`) into `archive_path`.
 pub fn packToFile(
     gpa: Allocator,
@@ -312,6 +466,57 @@ pub fn packToFile(
         collected.deinit(gpa);
     }
 
+    // Map the collected tree to engine inputs backed by lazily opened file readers.
+    const pack_inputs = try gpa.alloc(PackInput, collected.items.len);
+    defer gpa.free(pack_inputs);
+    const sources = try gpa.alloc(FileSource, collected.items.len);
+    defer gpa.free(sources);
+    for (collected.items, 0..) |ce, i| {
+        sources[i] = .{ .io = io, .dir = base_dir, .path = ce.source_path };
+        pack_inputs[i] = .{
+            .path = ce.archive_path,
+            .kind = ce.kind,
+            .mode = ce.mode,
+            .mtime_ns = ce.mtime_ns,
+            .link_target = ce.link_target,
+            .incompressible = ce.incompressible,
+            .reader = if (ce.kind == .file) sources[i].reader() else null,
+        };
+    }
+
+    var out_file = try base_dir.createFile(io, archive_path, .{ .truncate = true });
+    var file_closed = false;
+    errdefer {
+        if (!file_closed) out_file.close(io);
+        base_dir.deleteFile(io, archive_path) catch {};
+    }
+
+    var file_sink = FileSink{ .file = out_file, .io = io };
+    const summary = try packArchive(gpa, io, pack_inputs, null, opts, file_sink.sink(), null);
+
+    out_file.close(io);
+    file_closed = true;
+    return summary;
+}
+
+/// Pack `inputs` into a `.nga` archive delivered through `sink`.
+///
+/// `order` selects the processing order (a permutation of indices into `inputs`, `null` =
+/// natural order). The manifest always lists entries in `inputs` order, so a solid-optimized
+/// processing order never changes the listing order.
+pub fn packArchive(
+    gpa: Allocator,
+    io: Io,
+    inputs: []const PackInput,
+    order: ?[]const u32,
+    opts: PackOptions,
+    sink: ArchiveSink,
+    progress: ?PackProgress,
+) !PackSummary {
+    if (order) |o| {
+        if (o.len != inputs.len) return error.InvalidPackOrder;
+    }
+
     const blk_cap: usize = blk: {
         const req = opts.block_size orelse opts.codec_choice.defaultBlockSize();
         break :blk std.math.clamp(req, 64 * 1024, MAX_BLOCK_CAP);
@@ -327,35 +532,19 @@ pub fn packToFile(
         master_key = try crypto.deriveKey(gpa, io, pw, &enc_hdr.?);
     }
 
-    var out_file = try base_dir.createFile(io, archive_path, .{ .truncate = true });
-    var file_closed = false;
-    errdefer {
-        if (!file_closed) out_file.close(io);
-        base_dir.deleteFile(io, archive_path) catch {};
-    }
-
-    var write_off: u64 = 0;
-
-    // Reserve 32-byte fixed header (patched once blocks + manifest are finalized)
-    var placeholder_hdr: [FIXED_HEADER_LEN]u8 = @splat(0);
-    try out_file.writePositionalAll(io, &placeholder_hdr, 0);
-    write_off += FIXED_HEADER_LEN;
-
-    var enc_hdr_bytes: [crypto.ENC_HEADER_LEN]u8 = @splat(0);
-    if (enc_hdr) |eh| {
-        enc_hdr_bytes = eh.serialize();
-        try out_file.writePositionalAll(io, &enc_hdr_bytes, write_off);
-        write_off += crypto.ENC_HEADER_LEN;
-    }
-
     var blocks: std.ArrayList(BlockInfo) = .empty;
     defer blocks.deinit(gpa);
 
-    var manifest_entries: std.ArrayList(ManifestEntry) = .empty;
+    // One manifest slot per input; entry order follows `inputs`, not the processing order.
+    const manifest = try gpa.alloc(?ManifestEntry, inputs.len);
     defer {
-        for (manifest_entries.items) |e| e.deinit(gpa);
-        manifest_entries.deinit(gpa);
+        for (manifest) |slot| {
+            if (slot) |e| e.deinit(gpa);
+        }
+        gpa.free(manifest);
     }
+    @memset(manifest, null);
+    var manifest_count: usize = 0;
 
     var summary = PackSummary{
         .encrypted = is_enc,
@@ -368,11 +557,12 @@ pub fn packToFile(
     defer blk_buf.deinit(gpa);
     var blk_incomp_hint = false;
 
+    var write_off: u64 = 0;
+
     const flushBlock = struct {
         fn run(
             a: Allocator,
-            io_ctx: Io,
-            f: Io.File,
+            out: ArchiveSink,
             w_off: *u64,
             buf: *std.ArrayList(u8),
             incomp_hint: *bool,
@@ -401,7 +591,7 @@ pub fn packToFile(
             std.mem.writeInt(u32, bhdr[12..16], payload_size, .little);
 
             const block_file_off = w_off.*;
-            try f.writePositionalAll(io_ctx, &bhdr, w_off.*);
+            try out.write(out.ctx, &bhdr);
             w_off.* += BLOCK_HEADER_LEN;
 
             if (encrypted) {
@@ -409,10 +599,10 @@ pub fn packToFile(
                 const aad = buildBlockAad(block_idx, &bhdr);
                 const ct = try crypto.encryptAlloc(a, key, nonce, comp.data, &aad);
                 defer a.free(ct);
-                try f.writePositionalAll(io_ctx, ct, w_off.*);
+                try out.write(out.ctx, ct);
                 w_off.* += ct.len;
             } else {
-                try f.writePositionalAll(io_ctx, comp.data, w_off.*);
+                try out.write(out.ctx, comp.data);
                 w_off.* += comp.data.len;
             }
 
@@ -437,66 +627,84 @@ pub fn packToFile(
 
     var read_chunk_buf: [65536]u8 = undefined;
 
-    for (collected.items) |ce| {
-        switch (ce.kind) {
+    // Reserve 32-byte fixed header (patched once blocks + manifest are finalized)
+    var placeholder_hdr: [FIXED_HEADER_LEN]u8 = @splat(0);
+    try sink.write(sink.ctx, &placeholder_hdr);
+    write_off += FIXED_HEADER_LEN;
+
+    var enc_hdr_bytes: [crypto.ENC_HEADER_LEN]u8 = @splat(0);
+    if (enc_hdr) |eh| {
+        enc_hdr_bytes = eh.serialize();
+        try sink.write(sink.ctx, &enc_hdr_bytes);
+        write_off += crypto.ENC_HEADER_LEN;
+    }
+
+    for (0..inputs.len) |step| {
+        const in_idx: usize = if (order) |o| o[step] else step;
+        if (in_idx >= inputs.len) return error.InvalidPackOrder;
+        const item = &inputs[in_idx];
+
+        switch (item.kind) {
             .dir => {
-                {
-                    const path_dup = try gpa.dupe(u8, ce.archive_path);
-                    errdefer gpa.free(path_dup);
-                    try manifest_entries.append(gpa, .{
-                        .kind = .dir,
-                        .mode = ce.mode,
-                        .mtime_ns = ce.mtime_ns,
-                        .size = 0,
-                        .blake3 = @splat(0),
-                        .path = path_dup,
-                        .link_target = &.{},
-                        .extents = &.{},
-                    });
-                }
+                const path_dup = try gpa.dupe(u8, item.path);
+                manifest[in_idx] = .{
+                    .kind = .dir,
+                    .mode = item.mode,
+                    .mtime_ns = item.mtime_ns,
+                    .size = 0,
+                    .blake3 = @splat(0),
+                    .path = path_dup,
+                    .link_target = &.{},
+                    .extents = &.{},
+                };
+                manifest_count += 1;
                 summary.dirs += 1;
             },
             .symlink => {
                 has_symlinks = true;
-                {
-                    const path_dup = try gpa.dupe(u8, ce.archive_path);
-                    errdefer gpa.free(path_dup);
-                    const target_dup = try gpa.dupe(u8, ce.link_target);
-                    errdefer gpa.free(target_dup);
-                    try manifest_entries.append(gpa, .{
-                        .kind = .symlink,
-                        .mode = ce.mode,
-                        .mtime_ns = ce.mtime_ns,
-                        .size = 0,
-                        .blake3 = @splat(0),
-                        .path = path_dup,
-                        .link_target = target_dup,
-                        .extents = &.{},
-                    });
-                }
+                const path_dup = try gpa.dupe(u8, item.path);
+                errdefer gpa.free(path_dup);
+                const target_dup = try gpa.dupe(u8, item.link_target);
+                manifest[in_idx] = .{
+                    .kind = .symlink,
+                    .mode = item.mode,
+                    .mtime_ns = item.mtime_ns,
+                    .size = 0,
+                    .blake3 = @splat(0),
+                    .path = path_dup,
+                    .link_target = target_dup,
+                    .extents = &.{},
+                };
+                manifest_count += 1;
                 summary.symlinks += 1;
             },
             .file => {
-                // Separate compressible vs incompressible extensions into clean blocks in solid mode!
-                if (blk_buf.items.len > 0 and (!opts.solid or blk_incomp_hint != ce.incompressible)) {
-                    try flushBlock(gpa, io, out_file, &write_off, &blk_buf, &blk_incomp_hint, opts.codec_choice, is_enc, master_key, enc_hdr, &blocks, &summary);
-                }
-                if (blk_buf.items.len == 0) blk_incomp_hint = ce.incompressible;
+                const src = item.reader orelse return error.NoSourceReader;
+                defer if (src.close) |close_fn| close_fn(src.ctx);
 
-                var src_file = try base_dir.openFile(io, ce.source_path, .{});
-                defer src_file.close(io);
+                // Separate compressible vs incompressible extensions into clean blocks in solid mode!
+                if (blk_buf.items.len > 0 and (!opts.solid or blk_incomp_hint != item.incompressible)) {
+                    try flushBlock(gpa, sink, &write_off, &blk_buf, &blk_incomp_hint, opts.codec_choice, is_enc, master_key, enc_hdr, &blocks, &summary);
+                }
+                if (blk_buf.items.len == 0) blk_incomp_hint = item.incompressible;
 
                 var file_hasher = crypto.Blake3.init(.{});
                 var file_extents: std.ArrayList(Extent) = .empty;
-                errdefer file_extents.deinit(gpa);
+                defer file_extents.deinit(gpa);
 
                 var total_read: u64 = 0;
+                var skipped = false;
                 while (true) {
-                    const n = src_file.readStreaming(io, &.{&read_chunk_buf}) catch |err| switch (err) {
-                        error.EndOfStream => break,
+                    const n = src.read(src.ctx, &read_chunk_buf) catch |err| switch (err) {
+                        error.SourceSkipped => blk: {
+                            skipped = true;
+                            break :blk 0;
+                        },
                         else => return err,
                     };
-                    if (n == 0) continue;
+                    // A source may only be dropped before any of its bytes entered a block.
+                    if (skipped and total_read != 0) return error.SourceSkipped;
+                    if (n == 0) break;
                     const slice = read_chunk_buf[0..n];
                     file_hasher.update(slice);
                     total_read += n;
@@ -504,8 +712,8 @@ pub fn packToFile(
                     var s_off: usize = 0;
                     while (s_off < slice.len) {
                         if (blk_buf.items.len == blk_cap) {
-                            try flushBlock(gpa, io, out_file, &write_off, &blk_buf, &blk_incomp_hint, opts.codec_choice, is_enc, master_key, enc_hdr, &blocks, &summary);
-                            blk_incomp_hint = ce.incompressible;
+                            try flushBlock(gpa, sink, &write_off, &blk_buf, &blk_incomp_hint, opts.codec_choice, is_enc, master_key, enc_hdr, &blocks, &summary);
+                            blk_incomp_hint = item.incompressible;
                         }
                         const avail = blk_cap - blk_buf.items.len;
                         const take = @min(avail, slice.len - s_off);
@@ -528,43 +736,64 @@ pub fn packToFile(
                         s_off += take;
                     }
                 }
+                if (skipped) continue;
 
                 var fhash: [crypto.HASH_LEN]u8 = undefined;
                 file_hasher.final(&fhash);
 
                 {
-                    const path_dup = try gpa.dupe(u8, ce.archive_path);
+                    const path_dup = try gpa.dupe(u8, item.path);
                     errdefer gpa.free(path_dup);
                     const exts_owned = try file_extents.toOwnedSlice(gpa);
                     errdefer gpa.free(exts_owned);
-                    try manifest_entries.append(gpa, .{
+                    manifest[in_idx] = .{
                         .kind = .file,
-                        .mode = ce.mode,
-                        .mtime_ns = ce.mtime_ns,
+                        .mode = item.mode,
+                        .mtime_ns = item.mtime_ns,
                         .size = total_read,
                         .blake3 = fhash,
                         .path = path_dup,
                         .link_target = &.{},
                         .extents = exts_owned,
-                    });
+                    };
                 }
+                manifest_count += 1;
                 summary.files += 1;
                 summary.raw_bytes += total_read;
 
                 if (!opts.solid and blk_buf.items.len > 0) {
-                    try flushBlock(gpa, io, out_file, &write_off, &blk_buf, &blk_incomp_hint, opts.codec_choice, is_enc, master_key, enc_hdr, &blocks, &summary);
+                    try flushBlock(gpa, sink, &write_off, &blk_buf, &blk_incomp_hint, opts.codec_choice, is_enc, master_key, enc_hdr, &blocks, &summary);
                 }
             },
         }
+
+        if (progress) |p| try p.update(p.ctx, summary.raw_bytes);
     }
 
     // Flush final solid block
     if (blk_buf.items.len > 0) {
-        try flushBlock(gpa, io, out_file, &write_off, &blk_buf, &blk_incomp_hint, opts.codec_choice, is_enc, master_key, enc_hdr, &blocks, &summary);
+        try flushBlock(gpa, sink, &write_off, &blk_buf, &blk_incomp_hint, opts.codec_choice, is_enc, master_key, enc_hdr, &blocks, &summary);
+    }
+
+    // Compact the manifest slots into `inputs` order (ownership moves to `manifest_entries`).
+    const manifest_entries = try gpa.alloc(ManifestEntry, manifest_count);
+    defer {
+        for (manifest_entries) |e| e.deinit(gpa);
+        gpa.free(manifest_entries);
+    }
+    {
+        var k: usize = 0;
+        for (manifest) |*slot| {
+            if (slot.*) |e| {
+                manifest_entries[k] = e;
+                k += 1;
+                slot.* = null;
+            }
+        }
     }
 
     // Serialize & compress manifest (fgp6 or store fallback)
-    const raw_manifest = try serializeManifest(gpa, blocks.items, manifest_entries.items);
+    const raw_manifest = try serializeManifest(gpa, blocks.items, manifest_entries);
     defer gpa.free(raw_manifest);
 
     const comp_manifest = try codec.compressBlock(gpa, raw_manifest, .fgp6, false);
@@ -587,14 +816,14 @@ pub fn packToFile(
         .version = FORMAT_VERSION,
         .flags = flags,
         .block_count = @intCast(blocks.items.len),
-        .entry_count = @intCast(manifest_entries.items.len),
+        .entry_count = @intCast(manifest_entries.len),
         .manifest_offset = manifest_offset,
         .manifest_stored_size = manifest_stored_size,
     };
     const final_fixed_bytes = final_fixed.serialize();
 
     // Write manifest section
-    try out_file.writePositionalAll(io, &man_hdr, write_off);
+    try sink.write(sink.ctx, &man_hdr);
     write_off += MANIFEST_HEADER_LEN;
 
     if (is_enc) {
@@ -602,21 +831,18 @@ pub fn packToFile(
         const aad = buildManifestAad(&final_fixed_bytes, &enc_hdr_bytes, &man_hdr);
         const ct = try crypto.encryptAlloc(gpa, master_key, nonce, comp_manifest.data, &aad);
         defer gpa.free(ct);
-        try out_file.writePositionalAll(io, ct, write_off);
+        try sink.write(sink.ctx, ct);
         write_off += ct.len;
     } else {
-        try out_file.writePositionalAll(io, comp_manifest.data, write_off);
+        try sink.write(sink.ctx, comp_manifest.data);
         write_off += comp_manifest.data.len;
         const man_hash = crypto.blake3Hash(raw_manifest);
-        try out_file.writePositionalAll(io, &man_hash, write_off);
+        try sink.write(sink.ctx, &man_hash);
         write_off += crypto.HASH_LEN;
     }
 
     // Patch final 32-byte fixed header at offset 0
-    try out_file.writePositionalAll(io, &final_fixed_bytes, 0);
-
-    out_file.close(io);
-    file_closed = true;
+    try sink.writeFixedHeader(sink.ctx, &final_fixed_bytes);
 
     summary.archive_bytes = write_off;
     return summary;
@@ -649,11 +875,190 @@ pub fn peekHeader(io: Io, base_dir: Io.Dir, archive_path: []const u8) !PublicHea
     };
 }
 
-/// Opened `.nga` archive with parsed, authenticated manifest and single-block LRU cache.
+/// Open an archive from any random-access source and parse + authenticate its manifest.
+///
+/// The reader takes ownership of `src`: it is released by `ArchiveReader.deinit`, and also
+/// when opening fails.
+pub fn openReader(gpa: Allocator, io: Io, src: ArchiveSource, password: ?[]const u8) !ArchiveReader {
+    var r = ArchiveReader{
+        .gpa = gpa,
+        .io = io,
+        .src = src,
+        .file_size = 0,
+        .fixed = .{},
+        .enc = null,
+        .key = @splat(0),
+        .blocks = &.{},
+        .entries = &.{},
+    };
+    errdefer crypto.wipeKey(&r.key);
+    errdefer src.deinit(io);
+
+    const file_size = try src.length(io);
+    r.file_size = file_size;
+    if (file_size < FIXED_HEADER_LEN) return error.InvalidArchiveHeader;
+
+    var fbuf: [FIXED_HEADER_LEN]u8 = undefined;
+    try r.readExactAt(0, &fbuf, error.InvalidArchiveHeader);
+    const fixed = try FixedHeader.parse(&fbuf);
+
+    var enc: ?crypto.EncHeader = null;
+    var enc_bytes: [crypto.ENC_HEADER_LEN]u8 = @splat(0);
+
+    if (fixed.isEncrypted()) {
+        if (file_size < FIXED_HEADER_LEN + crypto.ENC_HEADER_LEN) return error.InvalidEncryptionHeader;
+        try r.readExactAt(FIXED_HEADER_LEN, &enc_bytes, error.InvalidEncryptionHeader);
+        enc = try crypto.EncHeader.parse(&enc_bytes);
+        const pw = password orelse return error.PasswordRequired;
+        r.key = try crypto.deriveKey(gpa, io, pw, &enc.?);
+    }
+    r.fixed = fixed;
+    r.enc = enc;
+
+    // Validate manifest bounds
+    if (fixed.manifest_stored_size < MANIFEST_HEADER_LEN or
+        fixed.manifest_offset > file_size or
+        fixed.manifest_stored_size > file_size - fixed.manifest_offset or
+        fixed.manifest_stored_size > MAX_MANIFEST_RAW + MANIFEST_HEADER_LEN + crypto.HASH_LEN)
+    {
+        return error.CorruptedManifest;
+    }
+
+    const man_buf = try gpa.alloc(u8, @intCast(fixed.manifest_stored_size));
+    defer gpa.free(man_buf);
+    try r.readExactAt(fixed.manifest_offset, man_buf, error.CorruptedManifest);
+
+    const man_hdr: *const [MANIFEST_HEADER_LEN]u8 = man_buf[0..MANIFEST_HEADER_LEN];
+    const man_codec = codec.CodecId.fromByte(man_hdr[0]) orelse return error.CorruptedManifest;
+    const man_raw_size = std.mem.readInt(u32, man_hdr[4..8], .little);
+    const man_comp_size = std.mem.readInt(u32, man_hdr[8..12], .little);
+    if (man_raw_size > MAX_MANIFEST_RAW) return error.CorruptedManifest;
+
+    const body = man_buf[MANIFEST_HEADER_LEN..];
+    var comp_manifest_bytes: []u8 = undefined;
+    var owned_comp = false;
+    defer if (owned_comp) gpa.free(comp_manifest_bytes);
+
+    var expected_man_hash: ?[crypto.HASH_LEN]u8 = null;
+
+    if (fixed.isEncrypted()) {
+        if (body.len != @as(usize, man_comp_size) + crypto.TAG_LEN) return error.CorruptedManifest;
+        const nonce = crypto.deriveNonce(enc.?.base_nonce, crypto.DOMAIN_MANIFEST, 0);
+        const aad = buildManifestAad(&fbuf, &enc_bytes, man_hdr);
+        comp_manifest_bytes = try crypto.decryptAlloc(gpa, r.key, nonce, body, &aad);
+        owned_comp = true;
+    } else {
+        if (body.len != @as(usize, man_comp_size) + crypto.HASH_LEN) return error.CorruptedManifest;
+        comp_manifest_bytes = @constCast(body[0..man_comp_size]);
+        expected_man_hash = body[man_comp_size..][0..crypto.HASH_LEN].*;
+    }
+
+    const raw_manifest = try codec.decompressBlock(gpa, man_codec, comp_manifest_bytes, man_raw_size);
+    defer gpa.free(raw_manifest);
+
+    if (expected_man_hash) |ehash| {
+        const actual = crypto.blake3Hash(raw_manifest);
+        if (!crypto.blake3Equal(actual, ehash)) return error.ManifestChecksumMismatch;
+    }
+
+    // Parse block_table + entries strictly
+    var cur = Cursor{ .bytes = raw_manifest };
+    const block_count = try cur.readU32();
+    if (block_count != fixed.block_count) return error.CorruptedManifest;
+
+    const min_blk_off: u64 = FIXED_HEADER_LEN + @as(u64, if (fixed.isEncrypted()) crypto.ENC_HEADER_LEN else 0);
+    const blocks = try gpa.alloc(BlockInfo, block_count);
+    errdefer gpa.free(blocks);
+    for (blocks) |*b| {
+        const foff = try cur.readU64();
+        const cid = codec.CodecId.fromByte(try cur.readU8()) orelse return error.CorruptedManifest;
+        const rsz = try cur.readU32();
+        const csz = try cur.readU32();
+        const hslice = try cur.readSlice(crypto.HASH_LEN);
+        const stored_sz: u64 = BLOCK_HEADER_LEN + @as(u64, csz) + @as(u64, if (fixed.isEncrypted()) crypto.TAG_LEN else 0);
+        if (rsz > MAX_BLOCK_CAP or foff < min_blk_off or foff > fixed.manifest_offset or stored_sz > fixed.manifest_offset - foff) {
+            return error.CorruptedManifest;
+        }
+        b.* = .{
+            .file_offset = foff,
+            .codec = cid,
+            .raw_size = rsz,
+            .comp_size = csz,
+            .raw_blake3 = hslice[0..crypto.HASH_LEN].*,
+        };
+    }
+
+    const entry_count = try cur.readU32();
+    if (entry_count != fixed.entry_count) return error.CorruptedManifest;
+
+    const entries = try gpa.alloc(ManifestEntry, entry_count);
+    var entries_init: usize = 0;
+    errdefer {
+        for (entries[0..entries_init]) |e| e.deinit(gpa);
+        gpa.free(entries);
+    }
+
+    for (0..entry_count) |idx| {
+        const kind = meta.EntryKind.fromByte(try cur.readU8()) orelse return error.CorruptedManifest;
+        const mode = try cur.readU32();
+        const mtime_ns = try cur.readI64();
+        const size = try cur.readU64();
+        const fhash_s = try cur.readSlice(crypto.HASH_LEN);
+        const path_len = try cur.readU16();
+        const path_s = try cur.readSlice(path_len);
+        try path_safety.validateArchivePath(path_s, false);
+
+        const link_len = try cur.readU16();
+        const link_s = try cur.readSlice(link_len);
+        if (kind != .symlink and link_len != 0) return error.CorruptedManifest;
+
+        const ext_cnt = try cur.readU32();
+        if (kind != .file and ext_cnt != 0) return error.CorruptedManifest;
+
+        const path_owned = try gpa.dupe(u8, path_s);
+        errdefer gpa.free(path_owned);
+        const link_owned: []u8 = if (link_len > 0) try gpa.dupe(u8, link_s) else &.{};
+        errdefer if (link_owned.len > 0) gpa.free(link_owned);
+
+        const exts: []Extent = if (ext_cnt > 0) try gpa.alloc(Extent, ext_cnt) else &.{};
+        errdefer if (exts.len > 0) gpa.free(exts);
+
+        var ext_sum: u64 = 0;
+        for (exts) |*ex| {
+            const bi = try cur.readU32();
+            const bo = try cur.readU32();
+            const ln = try cur.readU32();
+            if (bi >= block_count) return error.CorruptedManifest;
+            if (@as(u64, bo) + @as(u64, ln) > blocks[bi].raw_size) return error.CorruptedManifest;
+            ex.* = .{ .block_idx = bi, .block_offset = bo, .len = ln };
+            ext_sum += ln;
+        }
+        if (kind == .file and ext_sum != size) return error.CorruptedManifest;
+
+        entries[idx] = .{
+            .kind = kind,
+            .mode = mode,
+            .mtime_ns = mtime_ns,
+            .size = size,
+            .blake3 = fhash_s[0..crypto.HASH_LEN].*,
+            .path = path_owned,
+            .link_target = link_owned,
+            .extents = exts,
+        };
+        entries_init += 1;
+    }
+    if (cur.pos != raw_manifest.len) return error.CorruptedManifest;
+
+    r.blocks = blocks;
+    r.entries = entries;
+    return r;
+}
+
+/// Opened `.nga` archive with parsed, authenticated manifest and single-block cache.
 pub const ArchiveReader = struct {
     gpa: Allocator,
     io: Io,
-    file: Io.File,
+    src: ArchiveSource,
     file_size: u64,
     fixed: FixedHeader,
     enc: ?crypto.EncHeader,
@@ -666,6 +1071,7 @@ pub const ArchiveReader = struct {
     cached_block_data: ?[]u8 = null,
     blocks_decoded: usize = 0,
 
+    /// Open the archive file `archive_path` (relative to `base_dir`).
     pub fn open(
         gpa: Allocator,
         io: Io,
@@ -673,176 +1079,8 @@ pub const ArchiveReader = struct {
         archive_path: []const u8,
         password: ?[]const u8,
     ) !ArchiveReader {
-        var file = try base_dir.openFile(io, archive_path, .{});
-        errdefer file.close(io);
-
-        const file_size = try file.length(io);
-        if (file_size < FIXED_HEADER_LEN) return error.InvalidArchiveHeader;
-
-        var fbuf: [FIXED_HEADER_LEN]u8 = undefined;
-        if (try file.readPositionalAll(io, &fbuf, 0) != FIXED_HEADER_LEN) return error.InvalidArchiveHeader;
-        const fixed = try FixedHeader.parse(&fbuf);
-
-        var enc: ?crypto.EncHeader = null;
-        var enc_bytes: [crypto.ENC_HEADER_LEN]u8 = @splat(0);
-        var key: [crypto.KEY_LEN]u8 = @splat(0);
-        errdefer crypto.wipeKey(&key);
-
-        if (fixed.isEncrypted()) {
-            if (file_size < FIXED_HEADER_LEN + crypto.ENC_HEADER_LEN) return error.InvalidEncryptionHeader;
-            if (try file.readPositionalAll(io, &enc_bytes, FIXED_HEADER_LEN) != crypto.ENC_HEADER_LEN) return error.InvalidEncryptionHeader;
-            enc = try crypto.EncHeader.parse(&enc_bytes);
-            const pw = password orelse return error.PasswordRequired;
-            key = try crypto.deriveKey(gpa, io, pw, &enc.?);
-        }
-
-        // Validate manifest bounds
-        if (fixed.manifest_stored_size < MANIFEST_HEADER_LEN or
-            fixed.manifest_offset > file_size or
-            fixed.manifest_stored_size > file_size - fixed.manifest_offset or
-            fixed.manifest_stored_size > MAX_MANIFEST_RAW + MANIFEST_HEADER_LEN + crypto.HASH_LEN)
-        {
-            return error.CorruptedManifest;
-        }
-
-        const man_buf = try gpa.alloc(u8, @intCast(fixed.manifest_stored_size));
-        defer gpa.free(man_buf);
-        if (try file.readPositionalAll(io, man_buf, fixed.manifest_offset) != man_buf.len) {
-            return error.CorruptedManifest;
-        }
-
-        const man_hdr: *const [MANIFEST_HEADER_LEN]u8 = man_buf[0..MANIFEST_HEADER_LEN];
-        const man_codec = codec.CodecId.fromByte(man_hdr[0]) orelse return error.CorruptedManifest;
-        const man_raw_size = std.mem.readInt(u32, man_hdr[4..8], .little);
-        const man_comp_size = std.mem.readInt(u32, man_hdr[8..12], .little);
-        if (man_raw_size > MAX_MANIFEST_RAW) return error.CorruptedManifest;
-
-        const body = man_buf[MANIFEST_HEADER_LEN..];
-        var comp_manifest_bytes: []u8 = undefined;
-        var owned_comp = false;
-        defer if (owned_comp) gpa.free(comp_manifest_bytes);
-
-        var expected_man_hash: ?[crypto.HASH_LEN]u8 = null;
-
-        if (fixed.isEncrypted()) {
-            if (body.len != @as(usize, man_comp_size) + crypto.TAG_LEN) return error.CorruptedManifest;
-            const nonce = crypto.deriveNonce(enc.?.base_nonce, crypto.DOMAIN_MANIFEST, 0);
-            const aad = buildManifestAad(&fbuf, &enc_bytes, man_hdr);
-            comp_manifest_bytes = try crypto.decryptAlloc(gpa, key, nonce, body, &aad);
-            owned_comp = true;
-        } else {
-            if (body.len != @as(usize, man_comp_size) + crypto.HASH_LEN) return error.CorruptedManifest;
-            comp_manifest_bytes = @constCast(body[0..man_comp_size]);
-            expected_man_hash = body[man_comp_size..][0..crypto.HASH_LEN].*;
-        }
-
-        const raw_manifest = try codec.decompressBlock(gpa, man_codec, comp_manifest_bytes, man_raw_size);
-        defer gpa.free(raw_manifest);
-
-        if (expected_man_hash) |ehash| {
-            const actual = crypto.blake3Hash(raw_manifest);
-            if (!crypto.blake3Equal(actual, ehash)) return error.ManifestChecksumMismatch;
-        }
-
-        // Parse block_table + entries strictly
-        var cur = Cursor{ .bytes = raw_manifest };
-        const block_count = try cur.readU32();
-        if (block_count != fixed.block_count) return error.CorruptedManifest;
-
-        const min_blk_off: u64 = FIXED_HEADER_LEN + @as(u64, if (fixed.isEncrypted()) crypto.ENC_HEADER_LEN else 0);
-        const blocks = try gpa.alloc(BlockInfo, block_count);
-        errdefer gpa.free(blocks);
-        for (blocks) |*b| {
-            const foff = try cur.readU64();
-            const cid = codec.CodecId.fromByte(try cur.readU8()) orelse return error.CorruptedManifest;
-            const rsz = try cur.readU32();
-            const csz = try cur.readU32();
-            const hslice = try cur.readSlice(crypto.HASH_LEN);
-            const stored_sz: u64 = BLOCK_HEADER_LEN + @as(u64, csz) + @as(u64, if (fixed.isEncrypted()) crypto.TAG_LEN else 0);
-            if (rsz > MAX_BLOCK_CAP or foff < min_blk_off or foff > fixed.manifest_offset or stored_sz > fixed.manifest_offset - foff) {
-                return error.CorruptedManifest;
-            }
-            b.* = .{
-                .file_offset = foff,
-                .codec = cid,
-                .raw_size = rsz,
-                .comp_size = csz,
-                .raw_blake3 = hslice[0..crypto.HASH_LEN].*,
-            };
-        }
-
-        const entry_count = try cur.readU32();
-        if (entry_count != fixed.entry_count) return error.CorruptedManifest;
-
-        const entries = try gpa.alloc(ManifestEntry, entry_count);
-        var entries_init: usize = 0;
-        errdefer {
-            for (entries[0..entries_init]) |e| e.deinit(gpa);
-            gpa.free(entries);
-        }
-
-        for (0..entry_count) |idx| {
-            const kind = meta.EntryKind.fromByte(try cur.readU8()) orelse return error.CorruptedManifest;
-            const mode = try cur.readU32();
-            const mtime_ns = try cur.readI64();
-            const size = try cur.readU64();
-            const fhash_s = try cur.readSlice(crypto.HASH_LEN);
-            const path_len = try cur.readU16();
-            const path_s = try cur.readSlice(path_len);
-            try path_safety.validateArchivePath(path_s, false);
-
-            const link_len = try cur.readU16();
-            const link_s = try cur.readSlice(link_len);
-            if (kind != .symlink and link_len != 0) return error.CorruptedManifest;
-
-            const ext_cnt = try cur.readU32();
-            if (kind != .file and ext_cnt != 0) return error.CorruptedManifest;
-
-            const path_owned = try gpa.dupe(u8, path_s);
-            errdefer gpa.free(path_owned);
-            const link_owned: []u8 = if (link_len > 0) try gpa.dupe(u8, link_s) else &.{};
-            errdefer if (link_owned.len > 0) gpa.free(link_owned);
-
-            const exts: []Extent = if (ext_cnt > 0) try gpa.alloc(Extent, ext_cnt) else &.{};
-            errdefer if (exts.len > 0) gpa.free(exts);
-
-            var ext_sum: u64 = 0;
-            for (exts) |*ex| {
-                const bi = try cur.readU32();
-                const bo = try cur.readU32();
-                const ln = try cur.readU32();
-                if (bi >= block_count) return error.CorruptedManifest;
-                if (@as(u64, bo) + @as(u64, ln) > blocks[bi].raw_size) return error.CorruptedManifest;
-                ex.* = .{ .block_idx = bi, .block_offset = bo, .len = ln };
-                ext_sum += ln;
-            }
-            if (kind == .file and ext_sum != size) return error.CorruptedManifest;
-
-            entries[idx] = .{
-                .kind = kind,
-                .mode = mode,
-                .mtime_ns = mtime_ns,
-                .size = size,
-                .blake3 = fhash_s[0..crypto.HASH_LEN].*,
-                .path = path_owned,
-                .link_target = link_owned,
-                .extents = exts,
-            };
-            entries_init += 1;
-        }
-        if (cur.pos != raw_manifest.len) return error.CorruptedManifest;
-
-        return .{
-            .gpa = gpa,
-            .io = io,
-            .file = file,
-            .file_size = file_size,
-            .fixed = fixed,
-            .enc = enc,
-            .key = key,
-            .blocks = blocks,
-            .entries = entries,
-        };
+        const file = try base_dir.openFile(io, archive_path, .{});
+        return openReader(gpa, io, .{ .file = file }, password);
     }
 
     pub fn deinit(self: *ArchiveReader) void {
@@ -851,7 +1089,12 @@ pub const ArchiveReader = struct {
         self.gpa.free(self.entries);
         self.gpa.free(self.blocks);
         crypto.wipeKey(&self.key);
-        self.file.close(self.io);
+        self.src.deinit(self.io);
+    }
+
+    /// Read exactly `buf.len` bytes at `offset`, returning `short` when the source ends early.
+    fn readExactAt(self: *ArchiveReader, offset: u64, buf: []u8, short: anyerror) !void {
+        if (try self.src.readAt(self.io, offset, buf) != buf.len) return short;
     }
 
     /// Decode (or return cached) uncompressed bytes of block `block_idx`,
@@ -870,9 +1113,7 @@ pub const ArchiveReader = struct {
             bi.comp_size;
 
         var bhdr: [BLOCK_HEADER_LEN]u8 = undefined;
-        if (try self.file.readPositionalAll(self.io, &bhdr, bi.file_offset) != BLOCK_HEADER_LEN) {
-            return error.CorruptedBlock;
-        }
+        try self.readExactAt(bi.file_offset, &bhdr, error.CorruptedBlock);
         const disk_codec = codec.CodecId.fromByte(bhdr[0]) orelse return error.CorruptedBlock;
         const disk_raw = std.mem.readInt(u32, bhdr[4..8], .little);
         const disk_comp = std.mem.readInt(u32, bhdr[8..12], .little);
@@ -883,9 +1124,7 @@ pub const ArchiveReader = struct {
 
         const payload = try self.gpa.alloc(u8, expected_payload_sz);
         defer self.gpa.free(payload);
-        if (try self.file.readPositionalAll(self.io, payload, bi.file_offset + BLOCK_HEADER_LEN) != expected_payload_sz) {
-            return error.CorruptedBlock;
-        }
+        try self.readExactAt(bi.file_offset + BLOCK_HEADER_LEN, payload, error.CorruptedBlock);
 
         var comp_bytes: []u8 = payload;
         var owned_comp = false;
@@ -913,6 +1152,39 @@ pub const ArchiveReader = struct {
         return decoded;
     }
 
+    /// Stream the content of file entry `entry_index` through `sink` (null = verify only),
+    /// optionally reporting every decoded block. Returns the number of content bytes.
+    fn streamFileEntry(
+        self: *ArchiveReader,
+        entry_index: usize,
+        out: ?ByteSink,
+        visit_ctx: ?*anyopaque,
+        visit: ?*const fn (ctx: ?*anyopaque, block_idx: u32) void,
+    ) !u64 {
+        const e = &self.entries[entry_index];
+        if (e.kind != .file) return error.NotAFileEntry;
+        var hasher = crypto.Blake3.init(.{});
+        var written: u64 = 0;
+        for (e.extents) |ex| {
+            const blk = try self.getBlock(ex.block_idx);
+            if (visit) |v| v(visit_ctx, ex.block_idx);
+            const slice = blk[ex.block_offset .. ex.block_offset + ex.len];
+            hasher.update(slice);
+            if (out) |s| try s.write(s.ctx, slice);
+            written += slice.len;
+        }
+        var actual: [crypto.HASH_LEN]u8 = undefined;
+        hasher.final(&actual);
+        if (!crypto.blake3Equal(actual, e.blake3)) return error.FileChecksumMismatch;
+        return written;
+    }
+
+    /// Stream file entry `entry_index` through `out`, verifying its BLAKE3-256.
+    /// Returns the number of content bytes. A null `out` only verifies.
+    pub fn extractEntryTo(self: *ArchiveReader, entry_index: usize, out: ?ByteSink) !u64 {
+        return self.streamFileEntry(entry_index, out, null, null);
+    }
+
     /// Verify every block AND every file entry's BLAKE3 checksum without touching disk!
     pub fn verifyAll(self: *ArchiveReader) !VerifySummary {
         var sum = VerifySummary{};
@@ -920,30 +1192,35 @@ pub const ArchiveReader = struct {
         defer self.gpa.free(visited);
         @memset(visited, false);
 
+        const VisitState = struct {
+            flags: []bool,
+            count: usize = 0,
+
+            fn hit(ctx: ?*anyopaque, block_idx: u32) void {
+                const st: *@This() = @ptrCast(@alignCast(ctx.?));
+                if (!st.flags[block_idx]) {
+                    st.flags[block_idx] = true;
+                    st.count += 1;
+                }
+            }
+        };
+        var visit_state = VisitState{ .flags = visited };
+
         // 1. Verify every entry's path + per-file BLAKE3 (decoding referenced solid blocks in order, ONCE!)
-        for (self.entries) |e| {
+        for (self.entries, 0..) |e, idx| {
             try path_safety.validateArchivePath(e.path, builtin.os.tag == .windows);
             switch (e.kind) {
                 .dir => sum.dirs_verified += 1,
                 .symlink => sum.symlinks_verified += 1,
                 .file => {
-                    var hasher = crypto.Blake3.init(.{});
-                    for (e.extents) |ex| {
-                        const blk = try self.getBlock(ex.block_idx);
-                        if (!visited[ex.block_idx]) {
-                            visited[ex.block_idx] = true;
-                            sum.blocks_verified += 1;
-                        }
-                        hasher.update(blk[ex.block_offset .. ex.block_offset + ex.len]);
-                    }
-                    var actual: [crypto.HASH_LEN]u8 = undefined;
-                    hasher.final(&actual);
-                    if (!crypto.blake3Equal(actual, e.blake3)) return error.FileChecksumMismatch;
+                    const n = try self.streamFileEntry(idx, null, &visit_state, VisitState.hit);
                     sum.files_verified += 1;
-                    sum.raw_bytes += e.size;
+                    sum.raw_bytes += n;
                 },
             }
         }
+        sum.blocks_verified = visit_state.count;
+
         // 2. Also verify any unreferenced blocks if present
         for (visited, 0..) |v, bi| {
             if (!v) {
@@ -989,7 +1266,7 @@ pub const ArchiveReader = struct {
             sum.dirs += 1;
         }
 
-        for (self.entries) |e| {
+        for (self.entries, 0..) |e, idx| {
             if (!path_safety.matchesAnyFilter(e.path, opts.filters)) continue;
             if (e.kind != .file) continue;
 
@@ -1017,18 +1294,8 @@ pub const ArchiveReader = struct {
                 dest_dir.deleteFile(self.io, os_path) catch {};
             }
 
-            var hasher = crypto.Blake3.init(.{});
-            var written: u64 = 0;
-            for (e.extents) |ex| {
-                const blk = try self.getBlock(ex.block_idx);
-                const slice = blk[ex.block_offset .. ex.block_offset + ex.len];
-                hasher.update(slice);
-                try out_file.writeStreamingAll(self.io, slice);
-                written += slice.len;
-            }
-            var actual: [crypto.HASH_LEN]u8 = undefined;
-            hasher.final(&actual);
-            if (!crypto.blake3Equal(actual, e.blake3)) return error.FileChecksumMismatch;
+            var out_sink = FileByteSink{ .file = out_file, .io = self.io };
+            const written = try self.extractEntryTo(idx, out_sink.sink());
 
             if (opts.preserve_meta) {
                 meta.applyFileMetadata(out_file, self.io, e.mode, e.mtime_ns);
@@ -1083,6 +1350,54 @@ pub const ArchiveReader = struct {
 
         sum.blocks_decoded = self.blocks_decoded;
         return sum;
+    }
+};
+
+/// Sequential pull-reader over one file entry's content.
+/// The entry's BLAKE3-256 is verified when the end of the content is reached.
+pub const EntryCursor = struct {
+    reader: *ArchiveReader,
+    entry_index: usize,
+    extent_i: usize = 0,
+    offset: usize = 0,
+    hasher: crypto.Blake3,
+    done: bool = false,
+
+    pub fn init(reader: *ArchiveReader, entry_index: usize) EntryCursor {
+        return .{ .reader = reader, .entry_index = entry_index, .hasher = crypto.Blake3.init(.{}) };
+    }
+
+    /// Read up to `buf.len` content bytes; `0` means end of content (hash verified by then).
+    pub fn read(self: *EntryCursor, buf: []u8) !usize {
+        if (self.done or buf.len == 0) return 0;
+        const e = &self.reader.entries[self.entry_index];
+        if (e.kind != .file) return error.NotAFileEntry;
+        while (self.extent_i < e.extents.len) {
+            const ex = e.extents[self.extent_i];
+            const blk = try self.reader.getBlock(ex.block_idx);
+            const remain = ex.len - self.offset;
+            if (remain == 0) {
+                self.extent_i += 1;
+                self.offset = 0;
+                continue;
+            }
+            const take = @min(remain, buf.len);
+            const start = ex.block_offset + self.offset;
+            const slice = blk[start .. start + take];
+            @memcpy(buf[0..take], slice);
+            self.hasher.update(slice);
+            self.offset += take;
+            if (self.offset == ex.len) {
+                self.extent_i += 1;
+                self.offset = 0;
+            }
+            return take;
+        }
+        self.done = true;
+        var actual: [crypto.HASH_LEN]u8 = undefined;
+        self.hasher.final(&actual);
+        if (!crypto.blake3Equal(actual, e.blake3)) return error.FileChecksumMismatch;
+        return 0;
     }
 };
 

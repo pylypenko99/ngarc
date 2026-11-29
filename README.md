@@ -136,7 +136,28 @@ zig build -Doptimize=ReleaseFast
 
 # Cross-compile all 6 stripped ReleaseFast binaries -> zig-out/releases/
 zig build release-all
+
+# Build the 7-Zip format plugin -> zig-out/7zip/nga.dll
+zig build 7z
 ```
+
+### 7-Zip Plugin
+
+`nga.dll` is an out-of-process-free 7-Zip format handler: copy it into the `Formats` folder next to
+`7z.exe` (`C:\Program Files\7-Zip\Formats\nga.dll`; the folder may need to be created as admin).
+7-Zip (`7z.exe`, `7zFM.exe`, `7zG.exe`) then treats `.nga` as a native archive type and gains the
+`nga` type switch:
+
+```bash
+7z a -tnga out.nga dir/            # create (all codecs: -mm=fgp6|mbw6|store|auto|best)
+7z a -tnga -psecret out.nga dir/   # encrypt (Argon2id + XChaCha20-Poly1305)
+7z l out.nga                       # list / browse in the file manager
+7z t out.nga                       # BLAKE3-verified integrity test
+7z x -psecret out.nga -oout/       # extract
+```
+
+Creation requires a seekable output stream (the fixed header is patched at offset 0 last), exactly
+like 7-Zip's own `.7z` handler, so `7z a -so` reports "Not implemented".
 
 ---
 
