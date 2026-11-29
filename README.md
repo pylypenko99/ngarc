@@ -159,6 +159,14 @@ zig build 7z
 Creation requires a seekable output stream (the fixed header is patched at offset 0 last), exactly
 like 7-Zip's own `.7z` handler, so `7z a -so` reports "Not implemented".
 
+7-Zip's **GUI** builds the "Method", "Solid" and "Encryption" controls from a format-name table
+compiled into `CompressDialog.cpp` (7z, Zip, GZip, BZip2, xz, Tar, wim, Hash), so for `nga` those
+controls stay empty/disabled — a GUI limitation, not a plugin one. Use the command line above, or
+type the switches into the dialog's **Parameters** field, which is forwarded to the handler as
+`ISetProperties`: `m=mbw6`, `m=fgp6`, `m=store`, `m=best`, `s=off` (non-solid), `s=16m` (block size).
+Encrypted archives can be created from the command line (`-p…`); in the GUI only extraction prompts
+for a password.
+
 ---
 
 ## Documentation

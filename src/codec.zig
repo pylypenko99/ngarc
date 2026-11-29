@@ -43,7 +43,7 @@ pub const CodecChoice = enum {
         if (std.ascii.eqlIgnoreCase(s, "best") or std.ascii.eqlIgnoreCase(s, "hybrid")) return .best;
         if (std.ascii.eqlIgnoreCase(s, "fgp6") or std.ascii.eqlIgnoreCase(s, "p1") or std.ascii.eqlIgnoreCase(s, "fuzzy")) return .fgp6;
         if (std.ascii.eqlIgnoreCase(s, "mbw6") or std.ascii.eqlIgnoreCase(s, "p2") or std.ascii.eqlIgnoreCase(s, "bwt")) return .mbw6;
-        if (std.ascii.eqlIgnoreCase(s, "store") or std.ascii.eqlIgnoreCase(s, "none")) return .store;
+        if (std.ascii.eqlIgnoreCase(s, "store") or std.ascii.eqlIgnoreCase(s, "none") or std.ascii.eqlIgnoreCase(s, "copy")) return .store;
         return null;
     }
 

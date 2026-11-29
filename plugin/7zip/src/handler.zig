@@ -396,7 +396,7 @@ pub const Handler = struct {
             const name = names[i] orelse return com.E_INVALIDARG;
             const w = std.mem.span(name);
             const pv = &values[i];
-            if (nameIs(w, "c") or nameIs(w, "codec")) {
+            if (nameIs(w, "c") or nameIs(w, "codec") or nameIs(w, "m")) {
                 const s = pv.asBstr() orelse return com.E_INVALIDARG;
                 const utf8 = utf16ToUtf8(self.gpa, s) catch |err| return textError(err, com.E_OUTOFMEMORY);
                 defer self.gpa.free(utf8);
@@ -407,6 +407,21 @@ pub const Handler = struct {
                 o.block_size = @intCast(bytes);
             } else if (nameIs(w, "solid")) {
                 o.solid = pv.asBool() orelse (boolFromBstr(pv.asBstr()) orelse return com.E_INVALIDARG);
+            } else if (nameIs(w, "s")) {
+                // 7-Zip's standard solid switch: `-ms=off`, `-ms=on`, `-ms=16m`.
+                if (pv.asBstr()) |s| {
+                    if (nameIs(s, "on")) {
+                        o.solid = true;
+                    } else if (nameIs(s, "off")) {
+                        o.solid = false;
+                    } else if (sizeFromBstr(s)) |bytes| {
+                        o.block_size = std.math.cast(usize, bytes) orelse return com.E_INVALIDARG;
+                    } else return com.E_INVALIDARG;
+                } else if (pv.asBool()) |b| {
+                    o.solid = b;
+                } else if (pv.asU64()) |bytes| {
+                    o.block_size = std.math.cast(usize, bytes) orelse return com.E_INVALIDARG;
+                } else return com.E_INVALIDARG;
             } else if (nameIs(w, "x") or nameIs(w, "level")) {
                 // Level 0 means "store"; any other level keeps the codec (policy) untouched.
                 if (!o.codec_explicit) {
